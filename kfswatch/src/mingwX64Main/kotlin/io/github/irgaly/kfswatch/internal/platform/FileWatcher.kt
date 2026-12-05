@@ -591,12 +591,12 @@ internal actual class FileWatcher actual constructor(
                 val resource = threadResource
                 if (resource != null) {
                     resource.disposing = true
+                    logger?.debug { "send thread reset for disposing" }
+                    SetEvent(checkNotNull(threadResource).threadResetHandle)
                     true
                 } else false
             }
-            if (hasThread) {
-                stopAll()
-            } else {
+            if (!hasThread) {
                 dispose()
             }
         }
