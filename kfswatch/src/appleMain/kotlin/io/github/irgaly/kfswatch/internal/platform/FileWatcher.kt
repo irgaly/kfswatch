@@ -46,8 +46,11 @@ import platform.darwin.dispatch_semaphore_signal
 import platform.darwin.dispatch_semaphore_wait
 import platform.darwin.kevent
 import platform.darwin.kqueue
+import platform.posix.EACCES
 import platform.posix.ENOENT
+import platform.posix.EOPNOTSUPP
 import platform.posix.O_EVTONLY
+import platform.posix.O_NONBLOCK
 import platform.posix.errno
 import platform.posix.intptr_t
 import platform.posix.open
@@ -266,23 +269,31 @@ internal actual class FileWatcher actual constructor(
             val kevent = alloc<kevent>()
             var finishing = false
 
-            data class ChildDescriptor(
+            /**
+             * 監視対象ディレクトリの子要素情報
+             */
+            data class ChildEntry(
                 val targetDirectory: String,
                 val path: String,
-                val descriptor: Int
+                /**
+                 * 子要素を監視しているkqueue descriptor
+                 *
+                 * 子要素をopenできなかったときはnull
+                 */
+                val descriptor: Int?,
             )
 
             data class WatchInfo(
                 val targetDirectory: String,
-                val childDescriptors: MutableMap<String, ChildDescriptor> = mutableMapOf()
+                val childEntries: MutableMap<String, ChildEntry> = mutableMapOf()
             )
             val watchInfo: MutableMap<String, WatchInfo> = mutableMapOf()
-            var infoToRefresh: Pair<String, ChildDescriptor?>? = null
+            var infoToRefresh: Pair<String, ChildEntry?>? = null
             while(true) {
                 var kqueue: Int? = null
                 var threadResetPipeDescriptor: Int? = null
                 var descriptorsToTargetDirectory: Map<Int, String> = emptyMap()
-                var descriptorsToWatchInfo: Map<Int, Pair<WatchInfo, ChildDescriptor>> = emptyMap()
+                var descriptorsToWatchInfo: Map<Int, Pair<WatchInfo, ChildEntry>> = emptyMap()
                 val finish = withLock {
                     val resource = checkNotNull(threadResource)
                     kqueue = resource.kqueue
@@ -295,10 +306,12 @@ internal actual class FileWatcher actual constructor(
                             logger?.debug { "refresh children: $targetDirectory" }
                             // 監視中の状態のみ再列挙対応
                             val info = checkNotNull(watchInfo[targetDirectory])
-                            refreshInfo.second?.let { descriptor ->
-                                // 削除された可能性のあるファイルを監視除外
-                                unregisterKqueue(checkNotNull(kqueue), descriptor.descriptor)
-                                info.childDescriptors.remove(descriptor.path)
+                            refreshInfo.second?.let { entry ->
+                                entry.descriptor?.let { descriptor ->
+                                    // 削除された可能性のある子要素を監視除外
+                                    unregisterKqueue(checkNotNull(kqueue), descriptor)
+                                }
+                                info.childEntries.remove(entry.path)
                             }
                             val (children, listErrorMessage) = listChildren(targetDirectory)
                             if (listErrorMessage != null) {
@@ -306,24 +319,42 @@ internal actual class FileWatcher actual constructor(
                                 logger?.debug { "directory not found, stopping: $targetDirectory" }
                                 status.state = WatchState.Stopping
                             } else {
+                                val childEntryPaths = info.childEntries.keys.toMutableSet()
                                 for (path in children) {
-                                    if (!info.childDescriptors.contains(path)) {
-                                        // 監視追加
+                                    val registered = childEntryPaths.remove(path)
+                                    if (!registered) {
+                                        // 認知していない子要素を監視追加
                                         val descriptor = registerChild(
                                             checkNotNull(kqueue), targetDirectory, path
-                                        ) { errorMessage: String ->
-                                            onError(targetDirectory, "registerChild error: $errorMessage")
+                                        ) { message ->
+                                            onError(
+                                                targetDirectory,
+                                                "registerChild error: $message"
+                                            )
                                             // 監視停止
                                             status.state = WatchState.Stopping
                                         }
-                                        if (descriptor != null) {
-                                            info.childDescriptors[path] = ChildDescriptor(
-                                                targetDirectory, path, descriptor
-                                            )
-                                            onEvent(targetDirectory, path, FileWatcherEvent.Create)
-                                        }
+                                        info.childEntries[path] = ChildEntry(
+                                            targetDirectory, path, descriptor
+                                        )
                                         if (status.state == WatchState.Stopping) {
                                             break
+                                        } else {
+                                            onEvent(targetDirectory, path, FileWatcherEvent.Create)
+                                        }
+                                    }
+                                }
+                                if (status.state == WatchState.Watching) {
+                                    for (missingPath in childEntryPaths) {
+                                        val entry = checkNotNull(info.childEntries[missingPath])
+                                        if (entry.descriptor == null) {
+                                            // kqueueで監視していない子要素は親ディレクトリの要素列挙により削除を検出する
+                                            info.childEntries.remove(entry.path)
+                                            onEvent(
+                                                info.targetDirectory,
+                                                entry.path,
+                                                FileWatcherEvent.Delete,
+                                            )
                                         }
                                     }
                                 }
@@ -334,10 +365,12 @@ internal actual class FileWatcher actual constructor(
                     fun stopWatching(targetDirectory: String) {
                         unregisterKqueue(
                             checkNotNull(kqueue),
-                            checkNotNull(targetStatuses[targetDirectory]?.descriptor)
+                            checkNotNull(targetStatuses[targetDirectory]?.descriptor),
                         )
-                        checkNotNull(watchInfo[targetDirectory]).childDescriptors.forEach {
-                            unregisterKqueue(checkNotNull(kqueue), it.value.descriptor)
+                        checkNotNull(watchInfo[targetDirectory]).childEntries.values.forEach { entry ->
+                            entry.descriptor?.let { descriptor ->
+                                unregisterKqueue(checkNotNull(kqueue), descriptor)
+                            }
                         }
                         watchInfo.remove(targetDirectory)
                         targetStatuses.remove(targetDirectory)
@@ -391,19 +424,19 @@ internal actual class FileWatcher actual constructor(
                                             onError(targetDirectory, "registerChild: $errorMessage")
                                             childError = true
                                         }
-                                        if (descriptor != null) {
-                                            info.childDescriptors[path] = ChildDescriptor(
-                                                targetDirectory, path, descriptor
-                                            )
-                                        }
+                                        info.childEntries[path] = ChildEntry(
+                                            targetDirectory, path, descriptor
+                                        )
                                         if (childError) {
                                             break
                                         }
                                     }
                                     if (childError) {
                                         // 監視失敗
-                                        info.childDescriptors.values.forEach {
-                                            unregisterKqueue(checkNotNull(kqueue), it.descriptor)
+                                        info.childEntries.values.forEach { entry ->
+                                            entry.descriptor?.let { descriptor ->
+                                                unregisterKqueue(checkNotNull(kqueue), descriptor)
+                                            }
                                         }
                                         unregisterKqueue(checkNotNull(kqueue), targetDescriptor)
                                         targetStatuses.remove(targetDirectory)
@@ -428,8 +461,10 @@ internal actual class FileWatcher actual constructor(
                         checkNotNull(it.value.descriptor) to it.key
                     }
                     descriptorsToWatchInfo = watchInfo.values.flatMap { info ->
-                        info.childDescriptors.values.map {
-                            it.descriptor to Pair(info, it)
+                        info.childEntries.values.mapNotNull { entry ->
+                            entry.descriptor?.let { descriptor ->
+                                descriptor to Pair(info, entry)
+                            }
                         }
                     }.toMap()
                     if (targetStatuses.isEmpty()) {
@@ -495,7 +530,7 @@ internal actual class FileWatcher actual constructor(
                             )
                         )
                         val descriptor = kevent.ident.toInt()
-                        var (info, childDescriptor) =
+                        var (info, childEntry) =
                             descriptorsToWatchInfo[descriptor] ?: Pair(null, null)
                         val targetDirectory =
                             info?.targetDirectory ?: descriptorsToTargetDirectory[descriptor]
@@ -507,7 +542,7 @@ internal actual class FileWatcher actual constructor(
                             logger?.debug {
                                 "kevent: -> targetDirectory=${info.targetDirectory}"
                             }
-                            if (childDescriptor == null) {
+                            if (childEntry == null) {
                                 // 監視対象ディレクトリのイベント
                                 if ((kevent.fflags.toInt() and NOTE_WRITE) == NOTE_WRITE) {
                                     // 監視対象ディレクトリの子要素が変化した
@@ -526,7 +561,7 @@ internal actual class FileWatcher actual constructor(
                                     // 子要素のファイル・ディレクトリへの変更操作があった
                                     onEvent(
                                         info.targetDirectory,
-                                        childDescriptor.path,
+                                        childEntry.path,
                                         FileWatcherEvent.Modify
                                     )
                                 }
@@ -535,20 +570,20 @@ internal actual class FileWatcher actual constructor(
                                     // 親ディレクトリの NOTE_WRITE は発生する
                                     onEvent(
                                         info.targetDirectory,
-                                        childDescriptor.path,
+                                        childEntry.path,
                                         FileWatcherEvent.Delete
                                     )
-                                    infoToRefresh = Pair(info.targetDirectory, childDescriptor)
+                                    infoToRefresh = Pair(info.targetDirectory, childEntry)
                                 }
                                 if ((kevent.fflags.toInt() and NOTE_RENAME) == NOTE_RENAME) {
                                     // 子要素のファイル・ディレクトリの rename があった
                                     // 親ディレクトリの NOTE_WRITE は発生する
                                     onEvent(
                                         info.targetDirectory,
-                                        childDescriptor.path,
+                                        childEntry.path,
                                         FileWatcherEvent.Delete
                                     )
-                                    infoToRefresh = Pair(info.targetDirectory, childDescriptor)
+                                    infoToRefresh = Pair(info.targetDirectory, childEntry)
                                 }
                             }
                         }
@@ -646,13 +681,26 @@ internal actual class FileWatcher actual constructor(
         onError: (message: String) -> Unit
     ): Int? {
         return memScoped {
-            val descriptor = open("$targetDirectory/$path", O_EVTONLY)
+            val descriptor = open(
+                "$targetDirectory/$path",
+                // 子ファイルはFIFOの可能性がありnon blockで開く
+                O_EVTONLY or O_NONBLOCK,
+            )
             if (descriptor <= 0) {
-                if (errno != ENOENT) {
+                when(errno) {
                     // 子ファイルはこのタイミングですでにファイルが削除されている可能性があり得る
-                    // それ以外のopen失敗をエラー扱いする
-                    val error = checkNotNull(strerror(errno)).toKString()
-                    onError("open $targetDirectory/$path : $error")
+                    ENOENT -> Unit
+                    // 子ファイルがsocketだとopenできず、監視できない
+                    EOPNOTSUPP -> Unit
+                    EACCES -> {
+                        // 子ファイルへのアクセス権限がない
+                        // ファイル変更を監視できないためerrorログは出力するが監視は続行する
+                        logger?.error { "cannot open child file (EACCES), unable to get all modification events for:$path" }
+                    }
+                    else -> {
+                        val error = checkNotNull(strerror(errno)).toKString()
+                        onError("open $targetDirectory/$path : $error")
+                    }
                 }
                 null
             } else {
