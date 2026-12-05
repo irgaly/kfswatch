@@ -1,3 +1,12 @@
+# v1.5.2 - 2026/12/05 JST
+
+#### Fix
+
+* fix: open error with socket or pipe inside watching directory (macOS,
+  iOS) [#206](https://github.com/irgaly/kfswatch/pull/206)
+* fix: Linux, Windows: FileWatcher.close(): handle dispose on
+  watchingThread [#208](https://github.com/irgaly/kfswatch/pull/208)
+
 # v1.5.1 - 2026/11/21 JST
 
 #### Fix
